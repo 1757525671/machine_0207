@@ -41,6 +41,22 @@ bitwise_or(input: Tensor, other: Union[Tensor, int]) -> Tensor
 
 ## 调用示例
 
+### TileShape设置示例
+
+调用该operation接口前，应通过set_vec_tile_shapes设置TileShape。
+
+TileShape维度应和输出一致。
+
+如非广播场景，输入intput shape为[m, n]，other为[m, n]，输出为[m, n]，TileShape设置为[m1, n1]，则m1, n1分别用于切分m, n轴。
+
+广播场景，输入intput shape为[m, n]，other为[m, 1]，输出为[m, n]，TileShape设置为[m1, n1]，则m1, n1分别用于切分m, n轴。
+
+```python
+pypto.set_vec_tile_shapes(4, 16)
+```
+
+### 接口调用示例
+
 ```python
 a = pypto.tensor([2], pypto.DT_INT16)
 b = pypto.tensor([2], pypto.DT_INT16)

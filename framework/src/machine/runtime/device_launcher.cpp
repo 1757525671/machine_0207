@@ -26,6 +26,7 @@ extern "C" __attribute__((weak)) int AdxDataDumpServerInit();
 namespace npu::tile_fwk::dynamic {
 namespace {
     constexpr uint32_t kMinDefaultDim = 20;
+    constexpr uint32_t AICAIVRATIO = 2;
 }
 int GetCfgBlockdim() {
 #ifdef BUILD_WITH_CANN
@@ -36,6 +37,30 @@ int GetCfgBlockdim() {
 #else
     return kMinDefaultDim;
 #endif
+}
+
+int GetCfgMaxBlockdim() {
+    auto runtimeOptionsMaxBlockDim = config::GetRuntimeOption<int>("max_cube_blockdimm");
+    if (runtimeOptionsMaxBlockDim != 0) {
+        // runtime options控核的优先级要比set_stream_limit优先级高
+        return runtimeOptionsMaxBlockDim;
+    } else {
+        uint32_t cubeBlockDim = 0;
+        uint32_t vectorBlockDim = 0;
+        aclrtGetResInCurrentThread(ACL_RT_DEV_RES_CUBE_CORE, &cubeBlockDim);
+        aclrtGetResInCurrentThread(ACL_RT_DEV_RES_VECTOR_CORE, &vectorBlockDim);
+        if (vectorBlockDim != cubeBlockDim * AICAIVRATIO) {
+            auto rtsMaxBlockDim = std::min(cubeBlockDim, vectorBlockDim / AICAIVRATIO);
+            ALOG_WARN_F(
+                "The cubeBlockDim[%d] and vectorBlockDim[%d] should be set at a ratio of 1: %d. "
+                "Therefore, the cubeBlockDim and vectorBlockDim are set at %d and %d", 
+                cubeBlockDim, vectorBlockDim, AICAIVRATIO, rtsMaxBlockDim, rtsMaxBlockDim * AICAIVRATIO);
+            return rtsMaxBlockDim;
+        } else {
+            return cubeBlockDim;
+        }
+        
+    }
 }
 
 void (*forceLinkLibraryCompiler)() = &npu::tile_fwk::ForceLinkLibraryCompiler;
@@ -206,6 +231,7 @@ int DeviceLauncher::DeviceLaunchOnceWithDeviceTensorData(
     }
     if (streamSynchronize) {
         rc = DeviceRunner::Get().DynamicLaunchSynchronize(aicpuStream, nullptr, aicoreStream);
+        ASSERT(machine::GetRA()->CheckAllSentinels());
     }
     ALOG_INFO_F("finish Kernel Launch.");
 
@@ -233,7 +259,7 @@ int DeviceLauncher::DeviceRunOnce(Function *function, DevControlFlowCache* hostC
     uint8_t* devCtrlCache = nullptr;
     DeviceMemoryUtils devMemory(false);
     if (hostCtrlCache) {
-        devCtrlCache = devMemory.CopyToDev(reinterpret_cast<uint8_t *>(hostCtrlCache), hostCtrlCache->allCacheSize, nullptr);
+        devCtrlCache = devMemory.CopyToDev(reinterpret_cast<uint8_t *>(hostCtrlCache), hostCtrlCache->usedCacheSize, nullptr);
     }
 
     int rc = DeviceLaunchOnceWithDeviceTensorData(function, inputDeviceDataList, outputDeviceDataList,
@@ -493,7 +519,7 @@ int64_t DeviceLauncher::GetL2Offset() {
 uint8_t *DeviceLauncher::CopyControlFlowCache(DevControlFlowCache *ctrlCache) {
 #ifdef BUILD_WITH_CANN
     uint8_t *devCache = nullptr;
-    auto cacheSize = ctrlCache->allCacheSize;
+    auto cacheSize = ctrlCache->usedCacheSize;
     auto bufNum = DEFAULT_RUNTIME_DATA_RING_BUFFER_COUNT;
 
     int ret = rtMalloc((void **)&devCache, cacheSize * bufNum, RT_MEMORY_HBM, 0);
@@ -587,11 +613,13 @@ void DeviceLauncher::UnregisterKernelBin(void *hdl) {
 #endif
 }
 
-int DeviceLauncher::LaunchAicpuKernel(rtAicpuArgsEx_t &rtArgs, bool tripleStream, bool debugEnable) {
+int DeviceLauncher::LaunchAicpuKernel(rtAicpuArgsEx_t &rtArgs, bool tripleStream,
+                                      bool debugEnable, [[maybe_unused]]Function *function) {
 #ifdef BUILD_WITH_CANN
     auto ctrlStream = (aclrtStream)machine::GetRA()->GetCtrlStream();
     auto schedStream = (aclrtStream)machine::GetRA()->GetScheStream();
     auto &devRunner = DeviceRunner::Get();
+    devRunner.GetHostProfInstance().SetProfFunction(function);
     if (debugEnable) {
         devRunner.SetDebugEnable();
     }
@@ -609,11 +637,11 @@ int DeviceLauncher::LaunchAicpuKernel(rtAicpuArgsEx_t &rtArgs, bool tripleStream
         args->kArgs.parameter.runMode = RUN_SPLITTED_STREAM_SCHE;
         startTime = MsprofSysCycleTime();
         ret = rtAicpuKernelLaunchExWithArgs(
-            rtKernelType_t::KERNEL_TYPE_AICPU_KFC, "AST_DYN_AICPU", 3, &rtArgs, nullptr, schedStream, 0);
+            rtKernelType_t::KERNEL_TYPE_AICPU_KFC, "AST_DYN_AICPU", 5, &rtArgs, nullptr, schedStream, 0);
         devRunner.ReportHostProfInfo(startTime, 3, MSPROF_GE_TASK_TYPE_AI_CPU, false);
         return ret;
     } else {
-        const int nrAicpu = 5; // see also device_runner.cpp
+        const int nrAicpu = DeviceLauncher::GetDevProg(function)->devArgs.nrAicpu;
         args->kArgs.parameter.runMode = RUN_UNIFIED_STREAM;
         auto startTime = MsprofSysCycleTime();
         ret = rtAicpuKernelLaunchExWithArgs(
@@ -639,7 +667,14 @@ int DeviceLauncher::LaunchAicoreKernel(
     auto ret = rtKernelLaunchWithHandleV2(kernel, tilingKey, blockDim, &rtArgs, nullptr, aicoreStream, &rtTaskCfg);
     devRunner.ReportHostProfInfo(startTime, blockDim, MSPROF_GE_TASK_TYPE_MIX_AIC, true);
     if (debugEnable) {
+        auto scheStream = (aclrtStream)machine::GetRA()->GetScheStream();
+        int rc = DeviceRunner::Get().DynamicLaunchSynchronize(scheStream, nullptr, aicoreStream);
+        if (rc != 0) {
+            ALOG_ERROR("sync failed");
+            return rc;
+        }
         devRunner.SynchronizeDeviceToHostProfData();
+        ASSERT(machine::GetRA()->CheckAllSentinels());
     }
     return ret;
 #else

@@ -94,7 +94,7 @@ std::string CodeGenOpCloudNPU::PrintVnchwconvDynUnaligned(const PrintUnaryTmpBuf
     return os.str();
 }
 
-std::string CodeGenOpCloudNPU::PrintVnchwconvTileTensor() const {
+std::string CodeGenOpCloudNPU::PrintUnaryWithTmpTileTensor() const {
     std::string dstTensor = QueryTileTensorNameByIdx(ToUnderlying(MISOIdx::DST_IDX));
     std::string srcTensor = QueryTileTensorNameByIdx(ToUnderlying(MISOIdx::SRC1_IDX));
     std::string tmpTensor = QueryTileTensorNameByIdx(ToUnderlying(MISOIdx::SRC0_IDX));
@@ -105,7 +105,7 @@ std::string CodeGenOpCloudNPU::PrintVnchwconvTileTensor() const {
 
 std::string CodeGenOpCloudNPU::PrintVnchwconv(const PrintUnaryTmpBuffParam &param) const {
     if (isSupportLayout) {
-        return PrintVnchwconvTileTensor();
+        return PrintUnaryWithTmpTileTensor();
     }
     if (isDynamicFunction) {
         return PrintVnchwconvDynUnaligned(param);
@@ -129,7 +129,7 @@ std::string CodeGenOpCloudNPU::PrintReduceLastAxis(const PrintUnaryTmpBuffParam 
     std::vector<int64_t> srcRawShape = NormalizeShape(rawShape[ID2], SHAPE_DIM4);
     std::vector<int64_t> dstRawShape = NormalizeShape(rawShape[ID0], SHAPE_DIM4);
     std::vector<int64_t> tmpRawShape = NormalizeShape(rawShape[ID1], SHAPE_DIM4);
-    ALOG_INFO_F("rawShape[2] is %s", IntVecToStr(rawShape[ID2]).c_str());
+    CODEGEN_LOGI("rawShape[2] is %s", IntVecToStr(rawShape[ID2]).c_str());
 
     if (isSupportLayout) {
         return PrintReduceLastAxisTileTensor();
@@ -163,7 +163,7 @@ std::string CodeGenOpCloudNPU::PrintReduceLastAxisTileTensor() const {
         oss << WrapParamByAngleBrackets({lastUse});
     }
     oss << WrapParamByParentheses({dstTensor, src0Tensor, tmpTensor});
-    oss << ";\n";
+    oss << STMT_END;
     return oss.str();
 }
 
@@ -293,8 +293,9 @@ std::string CodeGenOpCloudNPU::PrintRoundLayout() const {
     std::string scalarTmpBuffer = FormatFloat(extOperandVal.Cast<float>());
 
     std::ostringstream oss;
-    oss << tileOpName.c_str() << "<float>" << "(" << dstTensor << ", " << tmpTensor << ", " << srcTensor << ", "
-        << scalarTmpBuffer << ");\n";
+    oss << tileOpName << "<float>";
+    oss << WrapParamByParentheses({dstTensor, tmpTensor, srcTensor, scalarTmpBuffer});
+    oss << STMT_END;
     return oss.str();
 }
 
@@ -307,7 +308,7 @@ std::string CodeGenOpCloudNPU::PrintRowSumlineStatic(const PrintUnaryTmpBuffPara
     int reduceAxis{-1};
     auto axis = opAttrs.at(OP_ATTR_PREFIX + "AXIS");
     if (axis.HasValue()) {
-        reduceAxis = npu::tile_fwk::AnyCast<int64_t>(axis);
+        reduceAxis = AnyCast<int64_t>(axis);
     }
     ASSERT(((reduceAxis >= 0) && (reduceAxis < (int(rawShape[ID2].size()) - 1))))
         << "unsupported reduce axis" << reduceAxis;
@@ -344,7 +345,7 @@ std::string CodeGenOpCloudNPU::PrintRowSumlineDynamicUnaligned(const PrintUnaryT
     int reduceAxis{-1};
     auto axis = opAttrs.at(OP_ATTR_PREFIX + "AXIS");
     if (axis.HasValue()) {
-        reduceAxis = npu::tile_fwk::AnyCast<int64_t>(axis);
+        reduceAxis = AnyCast<int64_t>(axis);
     }
     ASSERT(((reduceAxis >= 0) && (reduceAxis < (int(rawShape[ID2].size()) - 1))))
         << "unsupported reduce axis" << reduceAxis;
@@ -403,13 +404,15 @@ std::string CodeGenOpCloudNPU::PrintRowSumlineTileTensor() const {
     int reduceAxis{-1};
     auto axis = opAttrs.at(OP_ATTR_PREFIX + "AXIS");
     if (axis.HasValue()) {
-        reduceAxis = npu::tile_fwk::AnyCast<int64_t>(axis);
+        reduceAxis = AnyCast<int64_t>(axis);
     }
     ASSERT(((reduceAxis >= 0) && (reduceAxis < (int(rawShape[ID2].size()) - 1)))) << "unsupported reduce axis";
     reduceAxis += SHAPE_DIM5 - rawShape[0].size();
     std::ostringstream oss;
-    oss << tileOpName << "<" << reduceAxis << ">"
-        << "(" << dstTensor << ", " << src0Tensor << ", " << tmpTensor << ");\n";
+    oss << tileOpName;
+    oss << WrapParamByAngleBrackets({std::to_string(reduceAxis)});
+    oss << WrapParamByParentheses({dstTensor, src0Tensor, tmpTensor});
+    oss << STMT_END;
     return oss.str();
 }
 
@@ -423,6 +426,16 @@ std::string CodeGenOpCloudNPU::PrintRowSumline(const PrintUnaryTmpBuffParam &par
     return PrintRowSumlineStatic(param);
 }
 
+std::string CodeGenOpCloudNPU::PrintIsFinite([[maybe_unused]] const PrintUnaryTmpBuffParam &param) const {
+    ASSERT(isSupportLayout) << "`IsFinite` only supports `codegen_support_tile_tensor`==true! Please modify `tile_fwk_config.json`!";
+    std::string dstTensor = QueryTileTensorNameByIdx(ToUnderlying(MIMOIdx::DST_IDX));
+    std::string tmpTensor = QueryTileTensorNameByIdx(ToUnderlying(MIMOIdx::TMP_IDX));
+    std::string srcTensor = QueryTileTensorNameByIdx(ToUnderlying(MIMOIdx::SRC0_IDX));
+    std::ostringstream oss;
+    oss << tileOpName << "(" << JoinString({dstTensor, srcTensor, tmpTensor}, CONN_COMMA) << ");\n";
+    return oss.str();
+}
+
 std::string CodeGenOpCloudNPU::GenUnaryOpWithTmpBuff() const {
     // In this scenario, frontend set tmp buffer in output to optimize ooo schedule result.
     std::string s0Var = sm->QueryVarNameByTensorMagic(operandWithMagic[ID2]);
@@ -430,10 +443,10 @@ std::string CodeGenOpCloudNPU::GenUnaryOpWithTmpBuff() const {
     std::string dVar = sm->QueryVarNameByTensorMagic(operandWithMagic[ID0]);
 
     std::vector srcShape = this->rawShape[2];
-    ALOG_INFO_F("GenUnaryOpWithTmpBuff %s src raw shape: %s", tileOpName.c_str(), IntVecToStr(srcShape).c_str());
+    CODEGEN_LOGI("GenUnaryOpWithTmpBuff %s src raw shape: %s", tileOpName.c_str(), IntVecToStr(srcShape).c_str());
 
     std::vector dstShape = this->rawShape[0];
-    ALOG_INFO_F("GenUnaryOpWithTmpBuff %s dst raw shape: %s", tileOpName.c_str(), IntVecToStr(dstShape).c_str());
+    CODEGEN_LOGI("GenUnaryOpWithTmpBuff %s dst raw shape: %s", tileOpName.c_str(), IntVecToStr(dstShape).c_str());
 
     std::string srcDtypeStr = DataType2CCEStr(operandDtype[ID2]);
     std::string tmpDtypeStr = DataType2CCEStr(operandDtype[ID1]);
@@ -444,6 +457,10 @@ std::string CodeGenOpCloudNPU::GenUnaryOpWithTmpBuff() const {
     char buffer[BUFFER_SIZE_1024] = "CG_ERROR";
     if (opCode == Opcode::OP_TRANSPOSE_VNCHWCONV) {
         return PrintVnchwconv({s0Var, tmpVar, dVar, srcDtypeStr, tmpDtypeStr, dstDtypeStr});
+    }
+
+    if (opCode == Opcode::OP_SIGN) {
+        return PrintUnaryWithTmpTileTensor();
     }
 
     if (opCode == Opcode::OP_ROUND) {
@@ -464,6 +481,10 @@ std::string CodeGenOpCloudNPU::GenUnaryOpWithTmpBuff() const {
 
     if (opCode == Opcode::OP_COMPACT) {
         return PrintCompact({s0Var, tmpVar, dVar, srcDtypeStr, tmpDtypeStr, dstDtypeStr});
+    }
+
+    if (opCode == Opcode::OP_ISFINITE) {
+        return PrintIsFinite({s0Var, tmpVar, dVar, srcDtypeStr, tmpDtypeStr, dstDtypeStr});
     }
 
     std::string ostring(buffer);

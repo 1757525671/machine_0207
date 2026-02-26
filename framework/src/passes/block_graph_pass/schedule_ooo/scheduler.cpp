@@ -23,6 +23,7 @@ namespace npu::tile_fwk {
 
 constexpr int64_t MAX_L0A_SIZE = 64 * 1024;
 constexpr int64_t MAX_L0C_SIZE = 128 * 1024;
+constexpr int64_t MAX_L0MX_SIZE = 2 * 1024;
 constexpr int64_t MAX_BT_SIZE = 1 * 1024;
 constexpr int64_t MAX_FIX_SIZE = 1 * 1024;
 constexpr int64_t MAX_FIX_QUANT_PRE_SIZE = 1 * 2048;
@@ -80,7 +81,7 @@ IssueEntry::IssueEntry(Operation &op, uint64_t issueId)
     }
     for (auto iOperand : op.GetIOperands()) {
         for (auto pre : iOperand->GetProducers()) {
-            while (IsViewOp(*pre) && pre->GetOutputOperand(0)->GetMemoryTypeOriginal() != MemoryType::MEM_DEVICE_DDR) {
+            while (IsViewOp(*pre) && pre->GetOutputOperand(0)->GetMemoryTypeOriginal() < MemoryType::MEM_DEVICE_DDR) {
                 viewOps.push_back(pre);
                 pre = *(pre->GetInputOperand(0)->GetProducers().begin());
             }
@@ -237,10 +238,16 @@ Status OoOScheduler::DelBufRefCount(const int memId) {
 
 void OoOScheduler::PrintOpList(std::vector<Operation *> operations) {
     APASS_LOG_INFO_F(Elements::Operation, "==================== OP_LIST =====================");
+    bool needMark = false;
+    if (Platform::Instance().GetSoc().GetNPUArch() != NPUArch::DAV_3510 || !IsMixGraph(operations)) {
+        needMark = true;
+    }
     for (auto &op : operations) {
-        bool isCubeComponent = op->HasAttribute(OpAttributeKey::isCube) && op->GetBoolAttribute(OpAttributeKey::isCube);
-        if (!isCubeComponent) {
-            op->SetAIVCore(AIVCore::AIV0);
+        if (needMark) {
+            bool isCubeComponent = op->HasAttribute(OpAttributeKey::isCube) && op->GetBoolAttribute(OpAttributeKey::isCube);
+            if (!isCubeComponent) {
+                op->SetAIVCore(AIVCore::AIV0);
+            }
         }
         if (!op->oOperand.empty()) {
             APASS_LOG_INFO_F(Elements::Operation, "%s[%d], range[%zu, %zu]", op->GetOpcodeStr().c_str(), 
@@ -386,7 +393,7 @@ Status OoOScheduler::AllocTensorMemRange(IssueEntryPtr issue) {
     }
     for (auto& outTensor : issue->tileOp.GetOOperands()) {
         MemoryType memType = outTensor->GetMemoryTypeOriginal();
-        if (memType == MemoryType::MEM_DEVICE_DDR) {
+        if (memType >= MemoryType::MEM_DEVICE_DDR) {
             continue;
         }
         int memId = outTensor->memoryrange.memId;
@@ -738,7 +745,10 @@ Status OoOScheduler::GenSpillSchedule() {
         }
     }
     LOG_SCOPE_END(tGenSpillSchedule);
-    InitBufRefCount();
+    if (InitBufRefCount() != SUCCESS) {
+        APASS_LOG_ERROR_F(Elements::Operation, "InitBufRefCount failed!");
+        return FAILED;
+    }
     // 更新依赖关系
     if (InitDependencies() != SUCCESS) { 
         APASS_LOG_ERROR_F(Elements::Operation, "InitDependencies failed!"); 
@@ -779,7 +789,7 @@ void OoOScheduler::InitIssueQueuesAndBufferManager() {
 
 void OoOScheduler::UpdateAllocMap(IssueEntryPtr issue, std::map<int, IssueEntryPtr> &tensorAllocMap) {
     for (auto outTensor : issue->tileOp.GetOOperands()) {
-        if (outTensor->GetMemoryTypeOriginal() == MemoryType::MEM_DEVICE_DDR) {
+        if (outTensor->GetMemoryTypeOriginal() >= MemoryType::MEM_DEVICE_DDR) {
             continue;
         }
         int memId = outTensor->memoryrange.memId;
@@ -788,7 +798,7 @@ void OoOScheduler::UpdateAllocMap(IssueEntryPtr issue, std::map<int, IssueEntryP
         }
     }
     for (auto inTensor : issue->tileOp.GetIOperands()) {
-        if (inTensor->GetMemoryTypeOriginal() == MemoryType::MEM_DEVICE_DDR) {
+        if (inTensor->GetMemoryTypeOriginal() >= MemoryType::MEM_DEVICE_DDR) {
             continue;
         }
         int memId = inTensor->memoryrange.memId;
@@ -825,48 +835,60 @@ Status OoOScheduler::CheckAllocIssue() {
     return SUCCESS;
 }
 
-void OoOScheduler::InitLocalBuffer(LogicalTensorPtr oOperand, int memId) {
+Status OoOScheduler::InitLocalBuffer(LogicalTensorPtr oOperand, int memId) {
     if (oOperand->GetMemoryTypeOriginal() >= MemoryType::MEM_DEVICE_DDR) {
-        return;
+        return SUCCESS;
+    }
+    if (static_cast<uint64_t>(oOperand->tensor->GetRawDataSize()) != ShapeCeilAlign(oOperand->tensor->rawshape, oOperand->tensor->datatype)) {
+        APASS_LOG_WARN_F(Elements::Tensor, "InitLocalBuffer Failed at ShapeCeilAlign! "
+            "Please ensure that the rawTensor[%d] shapes are aligned.", oOperand->GetRawMagic());
     }
     if (localBufferMap.find(memId) == localBufferMap.end()) {
         localBufferMap[memId] = std::make_shared<LocalBuffer>(
-            memId, ShapeCeilAlign(oOperand->tensor->rawshape, oOperand->Datatype()), oOperand->GetMemoryTypeOriginal());
+            memId, oOperand->tensor->GetRawDataSize(), oOperand->GetMemoryTypeOriginal());
     } else {
-        localBufferMap[memId]->size =
-            std::max(localBufferMap[memId]->size, ShapeCeilAlign(oOperand->tensor->rawshape, oOperand->Datatype()));
+        localBufferMap[memId]->size = 
+            std::max(localBufferMap[memId]->size, static_cast<uint64_t>(oOperand->tensor->GetRawDataSize()));
     }
+    return SUCCESS;
 }
 
 void OoOScheduler::UpdateBufRefCount(IssueEntryPtr issue, LogicalTensorPtr tensor) {
     int memId = tensor->memoryrange.memId;
-    if (tensor->GetMemoryTypeOriginal() != MemoryType::MEM_DEVICE_DDR) {
+    if (tensor->GetMemoryTypeOriginal() < MemoryType::MEM_DEVICE_DDR) {
         bufRefCount_[memId]++;
         issue->reqMemIds.push_back(memId);
     }
 }
 
-void OoOScheduler::InitBufRefCount() {
+Status OoOScheduler::InitBufRefCount() {
     bufRefCount_.clear();
     for (const auto &issue : issueEntries) {
         issue->Clear();
         for (auto &tensor : issue->tileOp.GetIOperands()) {
             UpdateBufRefCount(issue, tensor);
             int memId = tensor->memoryrange.memId;
-            InitLocalBuffer(tensor, memId);
+            if (InitLocalBuffer(tensor, memId) == FAILED) {
+                APASS_LOG_ERROR_F(Elements::Operation, "InitLocalBuffer failed at InitBufRefCount!");
+ 	            return FAILED;
+            }
         }
         for (auto &tensor : issue->tileOp.GetOOperands()) {
             UpdateBufRefCount(issue, tensor);
             int memId = tensor->memoryrange.memId;
-            InitLocalBuffer(tensor, memId);
+            if (InitLocalBuffer(tensor, memId) == FAILED) {
+                APASS_LOG_ERROR_F(Elements::Operation, "InitLocalBuffer failed at InitBufRefCount!");
+ 	            return FAILED;
+            }
         }
     }
+    return SUCCESS;
 }
 
 Status OoOScheduler::InitAllocDependencies(IssueEntryPtr issue, std::unordered_map<int, IssueEntryPtr> &tensor2AllocMap) {
     for (auto &tensor : issue->tileOp.GetOOperands()) {
         int memId = tensor->memoryrange.memId;
-        if (tensor->GetMemoryTypeOriginal() != MemoryType::MEM_DEVICE_DDR) {
+        if (tensor->GetMemoryTypeOriginal() < MemoryType::MEM_DEVICE_DDR) {
             if (tensor2AllocMap.find(memId) == tensor2AllocMap.end()) {
                 APASS_LOG_ERROR_F(Elements::Operation, "Tensor[%d] must have alloc.", memId);
                 return FAILED;
@@ -943,13 +965,23 @@ Status OoOScheduler::InitDependencies() {
     return SUCCESS;
 }
 
-void OoOScheduler::CalcBufferSize(LogicalTensors tensors, std::map<MemoryType, int64_t> &bufferSize, std::set<int> &memIdMap) {
+Status OoOScheduler::CalcBufferSize(LogicalTensors tensors, std::map<MemoryType, int64_t> &bufferSize, std::set<int> &memIdMap) {
     for (auto tensor : tensors) {
+        if (tensor->GetMemoryTypeOriginal() == MemoryType::MEM_DEVICE_DDR) {
+            continue;
+        }
+        const auto &shape = tensor->tensor->GetRawShape();
+        if (std::any_of(shape.begin(), shape.end(), [](int64_t d) {return d <= 0;})) {
+            APASS_LOG_ERROR_F(Elements::Tensor, "Dynamic axis detected in %s, "
+                "OoOSchedule requires static rawShape.", tensor->Dump().c_str());
+            return FAILED;
+        }
         if (memIdMap.find(tensor->memoryrange.memId) == memIdMap.end()) {
-            bufferSize[tensor->GetMemoryTypeOriginal()] += tensor->GetDataSize();
+            bufferSize[tensor->GetMemoryTypeOriginal()] += tensor->tensor->GetRawDataSize();
             memIdMap.insert(tensor->memoryrange.memId);
         }
     }
+    return SUCCESS;
 }
 
 std::string OoOScheduler::dumpOpInfo(Operation &op) {
@@ -957,8 +989,8 @@ std::string OoOScheduler::dumpOpInfo(Operation &op) {
     oss << "OP: " << op.GetOpcodeStr().c_str() << "[" << op.GetOpMagic() << "] | ";
     oss << "Inputs: {";
     for (size_t i = 0; i < op.iOperand.size(); i++) {
-        oss << "Tensor[" << op.GetInputOperand(i)->GetMagic() << "] ";
-        oss << op.iOperand[i]->DumpSSA(false, true, true);
+        oss << "RawTensor[" << op.GetInputOperand(i)->tensor->GetRawMagic() << "] ";
+        oss << op.iOperand[i]->tensor->DumpSSA(true, true);
         if (i != op.iOperand.size() - 1) {
             oss << ", ";
         }
@@ -966,8 +998,8 @@ std::string OoOScheduler::dumpOpInfo(Operation &op) {
     oss << "}" << " | ";
     oss << "Outputs: {";
     for (size_t i = 0; i < op.oOperand.size(); i++) {
-        oss << "Tensor[" << op.GetOutputOperand(i)->GetMagic() << "] ";
-        oss << op.oOperand[i]->DumpSSA(false, true, true);
+        oss << "RawTensor[" << op.GetOutputOperand(i)->tensor->GetRawMagic() << "] ";
+        oss << op.oOperand[i]->tensor->DumpSSA(true, true);
         if (i != op.oOperand.size() - 1) {
             oss << ", ";
         }
@@ -979,8 +1011,9 @@ std::string OoOScheduler::dumpOpInfo(Operation &op) {
 Status OoOScheduler::CheckOpBufferSize(Operation *op) {
     std::map<MemoryType, int64_t> bufferSize;
     std::set<int> memIdMap;
-    CalcBufferSize(op->GetIOperands(), bufferSize, memIdMap);
-    CalcBufferSize(op->GetOOperands(), bufferSize, memIdMap);
+    if (CalcBufferSize(op->GetIOperands(), bufferSize, memIdMap) != SUCCESS || CalcBufferSize(op->GetOOperands(), bufferSize, memIdMap) != SUCCESS) {
+        return FAILED;
+    }
     for (auto &buffer : bufferSize) {
         if (localMemorySize.find(buffer.first) == localMemorySize.end()) {
             continue;
@@ -1043,8 +1076,8 @@ Status OoOScheduler::InitIssueCoreType(IssueEntryPtr issue, Operation* op,
         issue->coreLocation = opCoreTypeMap.at(OpCoreType::AIC);
         return SUCCESS;
     }
-    if (op->GetOutputOperand(0)->GetMemoryTypeOriginal() == MemoryType::MEM_DEVICE_DDR) {
-        if (op->GetIOperands().size() == 0 || op->GetInputOperand(0)->GetMemoryTypeOriginal() == MemoryType::MEM_DEVICE_DDR) {
+    if (op->GetOutputOperand(0)->GetMemoryTypeOriginal() >= MemoryType::MEM_DEVICE_DDR) {
+        if (op->GetIOperands().size() == 0 || op->GetInputOperand(0)->GetMemoryTypeOriginal() >= MemoryType::MEM_DEVICE_DDR) {
             issue->coreLocation = opCoreTypeMap.at(OpCoreType::AIC);
             return SUCCESS;
         }
@@ -1074,7 +1107,7 @@ void OoOScheduler::InitCoreConfig(const std::vector<Operation *> &operations) {
 
 Status OoOScheduler::InitIssueEntry(Operation* op, const std::unordered_map<Operation*, std::pair<OpCoreType, int>> &opCoreMap) {
     if (IsViewOp(*op)) {
-        if (op->GetOutputOperand(0)->GetMemoryTypeOriginal() == MemoryType::MEM_DEVICE_DDR) {
+        if (op->GetOutputOperand(0)->GetMemoryTypeOriginal() >= MemoryType::MEM_DEVICE_DDR) {
             newOperations_.push_back(op);
         }
         return SUCCESS;
@@ -1125,7 +1158,10 @@ Status OoOScheduler::Init(const std::vector<Operation *> &operations, const std:
     }
     numTotalIssues = issueEntries.size();
 
-    InitBufRefCount();
+    if (InitBufRefCount() != SUCCESS) {
+        APASS_LOG_ERROR_F(Elements::Operation, "InitBufRefCount failed!");
+        return FAILED;
+    }
     // 初始化issueEntry，构建依赖关系
     if (InitDependencies() != SUCCESS) {
         APASS_LOG_ERROR_F(Elements::Operation, "InitDependencies failed!");
@@ -1144,6 +1180,8 @@ Status OoOScheduler::Init(const std::vector<Operation *> &operations, const std:
 
 void OoOScheduler::InitMemorySize() {
     localMemorySize = {
+        {MemoryType::MEM_L0AMX, MAX_L0MX_SIZE},
+        {MemoryType::MEM_L0BMX, MAX_L0MX_SIZE},
         {MemoryType::MEM_L0A, MAX_L0A_SIZE},
         {MemoryType::MEM_L0C, MAX_L0C_SIZE},
         {MemoryType::MEM_BT, MAX_BT_SIZE},
@@ -1183,6 +1221,33 @@ Status OoOScheduler::Schedule(const std::vector<Operation *> &operations, const 
     if (CheckAndUpdateLifecycle() != SUCCESS) {
         APASS_LOG_ERROR_F(Elements::Operation, "CheckAndUpdateLifecycle failed!");
         return FAILED;
+    }
+    for (size_t i = 0; i < operations.size(); i++) {
+        if (operations[i]->GetOpcode() == Opcode::OP_L1_TO_L0B_SCALE) {
+            auto l0MxOut = operations[i]->GetOOperands()[0];
+            auto consOp = *l0MxOut->GetConsumers().begin();
+            LogicalTensorPtr l0ATensor, l0BTensor, l0AMXTensor, l0BMXTensor;
+            for (auto &l0Tensor : consOp->GetIOperands()) {
+                if (l0Tensor->GetMemoryTypeOriginal() == MemoryType::MEM_L0A) {
+                    l0ATensor = l0Tensor;
+                } else if (l0Tensor->GetMemoryTypeOriginal() == MemoryType::MEM_L0B) {
+                    l0BTensor = l0Tensor;
+                } else if (l0Tensor->GetMemoryTypeOriginal() == MemoryType::MEM_L0AMX) {
+                    l0AMXTensor = l0Tensor;
+                } else if (l0Tensor->GetMemoryTypeOriginal() == MemoryType::MEM_L0BMX) {
+                    l0BMXTensor = l0Tensor;
+                }
+            }
+            l02L0MXMap_[l0ATensor] = l0AMXTensor;
+            l02L0MXMap_[l0BTensor] = l0BMXTensor;
+        }
+    }
+    for (auto &entry : l02L0MXMap_) {
+        auto l0Tensor = entry.first;
+        auto l0MXTensor = entry.second;
+        int l0MemID = l0Tensor->memoryrange.memId;
+        int l0MemMXID = l0MXTensor->memoryrange.memId;
+        l0MXTensor->memoryrange = TileRange(localBufferMap[l0MemID]->start >> 4, localBufferMap[l0MemID]->end >> 4, l0MemMXID);
     }
     PrintOpList(newOperations_);
     function_.SetStackWorkespaceSize(workspaceOffset);
@@ -1286,7 +1351,7 @@ Status OoOScheduler::GetMoveOpInTensor(Opcode moveOpcode, Operation &occupyOp, L
             return FAILED;
         }
         inTensor = occupyOp.GetIOperands()[0];
-        if (inTensor == nullptr || inTensor->GetMemoryTypeOriginal() != MemoryType::MEM_DEVICE_DDR) {
+        if (inTensor == nullptr || inTensor->GetMemoryTypeOriginal() < MemoryType::MEM_DEVICE_DDR) {
             APASS_LOG_WARN_F(Elements::Tensor, "inTensor is illegal, GetMoveOpInTensor failed.");
             return FAILED;
         }

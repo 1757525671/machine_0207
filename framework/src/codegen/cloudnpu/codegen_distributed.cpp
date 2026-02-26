@@ -23,8 +23,8 @@
 
 namespace npu::tile_fwk {
 
-using AtomicType = npu::tile_fwk::Distributed::AtomicType;
-using DistOpAttr = npu::tile_fwk::Distributed::DistOpAttr;
+using AtomicType = Distributed::AtomicType;
+using DistOpAttr = Distributed::DistOpAttr;
 constexpr int32_t GM2UB_SHMEMDATA_INDEX = 2;
 
 void CheckInRange(int64_t value)
@@ -57,13 +57,13 @@ std::string CodeGenOpCloudNPU::GetTemplateDType() const
         {Opcode::OP_DISPATCH_SET_FLAG, 4},
     };
     auto it = dTypeOperandIndexMap.find(opCode);
-    ASSERT(it != dTypeOperandIndexMap.end());
+    ASSERT(it != dTypeOperandIndexMap.end()) << "Opcode is out of range";
     int32_t operandIndex = it->second;
     return DataType2CCEStr(operandDtype[operandIndex]);
 }
 
 std::string CodeGenOpCloudNPU::GenExtraTemplateParamsForMoeDistributedCombine(int32_t operandIndex) const {
-    DistOpAttr distOpAttr = npu::tile_fwk::AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
+    DistOpAttr distOpAttr = AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
     int64_t secondToLastIndex = 2;
     int64_t rowShape = originShape[operandIndex][originShape[operandIndex].size() - secondToLastIndex];
     if (distOpAttr.rowShape != -1) {
@@ -79,23 +79,23 @@ std::string CodeGenOpCloudNPU::GenExtraTemplateParamsForMoeDistributedCombine(in
 std::string CodeGenOpCloudNPU::GenTemplateParamsForPutAndGet() const
 {
     std::ostringstream oss;
-    static const std::unordered_map<Opcode, std::array<int32_t, 3>> opcodeIndexMap = {
-        {Opcode::OP_SHMEM_PUT, {3, 4, 3}},
-        {Opcode::OP_SHMEM_GET, {0, 3, 3}},
-        {Opcode::OP_SHMEM_PUT_UB2GM, {1, GM2UB_SHMEMDATA_INDEX, 1}},
-        {Opcode::OP_SHMEM_GET_GM2UB, {0, 3, 3}}
+    static const std::unordered_map<Opcode, std::array<int32_t, 2>> opcodeIndexMap = {
+        {Opcode::OP_SHMEM_PUT, {3, 4}},
+        {Opcode::OP_SHMEM_GET, {0, 3}},
+        {Opcode::OP_SHMEM_PUT_UB2GM, {1, GM2UB_SHMEMDATA_INDEX}},
+        {Opcode::OP_SHMEM_GET_GM2UB, {0, 3}}
     };
-    auto [nonShmemDataIndex, shmemDataIndex, shapeIndex] = opcodeIndexMap.at(opCode);
-    const std::vector<int64_t>& tileShape = originShape[shapeIndex];
+    auto [nonShmemDataIndex, shmemDataIndex] = opcodeIndexMap.at(opCode);
+    const std::vector<int64_t>& tileShape = originShape[shmemDataIndex];
     int64_t tileRowShape = tileShape[tileShape.size() - 2];
     int64_t tileColShape = tileShape[tileShape.size() - 1];
 
-    DistOpAttr distOpAttr = npu::tile_fwk::AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
+    DistOpAttr distOpAttr = AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
 
     int64_t bufferRowShape = distOpAttr.copyBufferShape[0];
     int64_t bufferColShape = distOpAttr.copyBufferShape[1];
 
-    const std::vector<int64_t>& shmemTensorRawShape = rawShape[shapeIndex];
+    const std::vector<int64_t>& shmemTensorRawShape = rawShape[shmemDataIndex];
     const std::vector<int64_t>& nonShmemTensorRawShape = rawShape[nonShmemDataIndex];
     int64_t srcStride = nonShmemTensorRawShape[nonShmemTensorRawShape.size() - 1];
     int64_t dstStride = shmemTensorRawShape[shmemTensorRawShape.size() - 1];
@@ -114,19 +114,19 @@ std::string CodeGenOpCloudNPU::GenTemplateParamsForPutAndGet() const
     oss << "<" << DataType2CCEStr(operandDtype[nonShmemDataIndex]) << ", " << DataType2CCEStr(operandDtype[shmemDataIndex])
         << ", " << tileRowShape << ", " << tileColShape << ", " << bufferRowShape
         << ", " << bufferColShape << ", " << srcStride << ", " << dstStride << ", "
-        << npu::tile_fwk::Distributed::AtomicTypeToString(distOpAttr.atomicType) << ">";
+        << Distributed::AtomicTypeToString(distOpAttr.atomicType) << ">";
     return oss.str();
 }
 
 std::string CodeGenOpCloudNPU::GenTemplateParamsForSignal() const
 {
     std::ostringstream oss;
-    DistOpAttr distOpAttr = npu::tile_fwk::AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
+    DistOpAttr distOpAttr = AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
     oss << "<" << std::to_string(distOpAttr.signalValue) << ", "
         << std::to_string(distOpAttr.signalStride) << ", "
         << std::to_string(distOpAttr.tileRowShape) << ", "
         << std::to_string(distOpAttr.tileColShape) << ", "
-        << npu::tile_fwk::Distributed::AtomicTypeToString(distOpAttr.atomicType) << ">";
+        << Distributed::AtomicTypeToString(distOpAttr.atomicType) << ">";
     return oss.str();
 }
 
@@ -150,7 +150,7 @@ std::string CodeGenOpCloudNPU::GenTemplateParamsForSet() const
 {
     std::ostringstream oss;
     int32_t shmemTensorIndex = 3;
-    DistOpAttr distOpAttr = npu::tile_fwk::AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
+    DistOpAttr distOpAttr = AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
     int64_t bufferEleNum = distOpAttr.setBufferShape[0];
     int32_t rowDimIndex = 2;
     int32_t colDimIndex = 3;
@@ -173,7 +173,7 @@ std::string CodeGenOpCloudNPU::GenTemplateParamsDefault() const
     std::ostringstream oss;
     DistOpAttr distOpAttr;
     if (opAttrs.count(OpAttributeKey::distOpAttr) != 0) {
-        distOpAttr = npu::tile_fwk::AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
+        distOpAttr = AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
     }
     if (distOpAttr.extraTemplateParam.empty()) {
         oss << "<" << GetTemplateDType() << ">";
@@ -225,11 +225,30 @@ std::string CodeGenOpCloudNPU::GenOffsetsAndRawShapes(int32_t operandIndex, int3
     return GenOffsets(operandIndex, dim) + ", " + GenRawShapes(operandIndex, dim);
 }
 
-std::string CodeGenOpCloudNPU::GenOffsetsAndRawShapesForShmemPutAndGet() const
+std::string CodeGenOpCloudNPU::GenOffsetsAndRawShapesForShmemPut() const
 {
     std::ostringstream oss;
-    int32_t nonShmemDataIndex = (opCode == Opcode::OP_SHMEM_PUT) ? 3 : 0;
-    int32_t shmemDataIndex = (opCode == Opcode::OP_SHMEM_PUT) ? 4 : 3;
+    int32_t nonShmemDataIndex = 3;
+    int32_t shmemDataIndex = 4;
+    int32_t nonShmemDataDim = originShape[nonShmemDataIndex].size();
+    int32_t shmemDataDim = 4;
+    std::string viewOffsetStr = dynamicValidShape[shmemDataIndex][2].Dump();
+    size_t firstComma = viewOffsetStr.find(",");
+    size_t lastComma = viewOffsetStr.rfind(",");
+    std::string viewOffset = viewOffsetStr.substr(firstComma + 1, lastComma - firstComma - 1);
+    if (viewOffset.find("RUNTIME_GetTensorDataInt32Dim2") != std::string::npos) {
+        oss << ", " << GenOffsetsAndRawShapes(nonShmemDataIndex, nonShmemDataDim) << ", " << GenOffsetsAndRawShapes(shmemDataIndex, shmemDataDim) << ", " << viewOffset;
+    } else {
+        oss << ", " << GenOffsetsAndRawShapes(nonShmemDataIndex, nonShmemDataDim) << ", " << GenOffsetsAndRawShapes(shmemDataIndex, shmemDataDim) << ", " << -1;
+    }
+    return oss.str();
+}
+
+std::string CodeGenOpCloudNPU::GenOffsetsAndRawShapesForShmemGet() const
+{
+    std::ostringstream oss;
+    int32_t nonShmemDataIndex = 0;
+    int32_t shmemDataIndex = 3;
     int32_t nonShmemDataDim = originShape[nonShmemDataIndex].size();
     int32_t shmemDataDim = 4;
     oss << ", " << GenOffsetsAndRawShapes(nonShmemDataIndex, nonShmemDataDim) << ", " << GenOffsetsAndRawShapes(shmemDataIndex, shmemDataDim);
@@ -272,7 +291,7 @@ std::string CodeGenOpCloudNPU::GenOffsetsAndRawShapesForMoeDistributedCombineRec
     std::ostringstream oss;
     int32_t shmemDataIndex = 6;
     int32_t shmemDataDim = 4;
-    DistOpAttr distOpAttr = npu::tile_fwk::AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
+    DistOpAttr distOpAttr = AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
     oss << ", " << GenOffsets(shmemDataIndex, shmemDataDim) << ", " << distOpAttr.rowOffset;
     return oss.str();
 }
@@ -339,7 +358,7 @@ std::string CodeGenOpCloudNPU::GenOffsetsAndRawShapesForFfnCombineInfo() const
 std::string CodeGenOpCloudNPU::GenOffsetsAndRawShapesForShmemSet() const
 {
     std::ostringstream oss;
-    DistOpAttr distOpAttr = npu::tile_fwk::AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
+    DistOpAttr distOpAttr = AnyCast<DistOpAttr>(opAttrs.at(OpAttributeKey::distOpAttr));
     int32_t shmemTensorIndex = 3;
     int32_t shmemTensorDim;
     if (distOpAttr.setType == 0) {
@@ -361,10 +380,10 @@ std::string CodeGenOpCloudNPU::GenExtraParamsStr() const
 {
     static const std::unordered_map<Opcode,
         std::function<std::string(CodeGenOpCloudNPU const*)>> offsetsAndRawShapesHandlers = {
-        {Opcode::OP_SHMEM_PUT, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemPutAndGet(); }},
-        {Opcode::OP_SHMEM_GET, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemPutAndGet(); }},
+        {Opcode::OP_SHMEM_PUT, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemPut(); }},
+        {Opcode::OP_SHMEM_GET, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemGet(); }},
         {Opcode::OP_SHMEM_PUT_UB2GM, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemPutAndGetUB(); }},
-        {Opcode::OP_SHMEM_GET_GM2UB, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemPutAndGet(); }},
+        {Opcode::OP_SHMEM_GET_GM2UB, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemGet(); }},
         {Opcode::OP_SHMEM_SIGNAL, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForShmemSignal(); }},
         {Opcode::OP_MOE_DISTRIBUTED_COMBINE_SEND, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForMoeDistributedCombineSend(); }},
         {Opcode::OP_MOE_DISTRIBUTED_COMBINE_RECEIVE, [](const CodeGenOpCloudNPU* self) { return self->GenOffsetsAndRawShapesForMoeDistributedCombineReceive(); }},
